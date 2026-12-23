@@ -22,6 +22,7 @@ SHARE_DIR = os.environ.get("CPF_WEB_SHARE", "")
 L2K_HOST = os.environ.get("CPF_WEB_L2K_HOST", "127.0.0.1")
 DAEMON_PID = os.environ.get("CPF_DAEMON_PID", "")
 DAEMON_PROFILE = os.environ.get("CPF_DAEMON_PROFILE", "")
+DESIRED_FILE = os.environ.get("CPF_DESIRED_FILE", "")
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -50,10 +51,29 @@ def pid_alive(pid):
         return False
 
 
+def desired_entries():
+    # fail open: unreadable/corrupt desired-state just means "nothing pinned"
+    try:
+        with open(DESIRED_FILE, encoding="utf-8") as fh:
+            v = json.load(fh)
+        return [e for e in v if isinstance(e, dict)] if isinstance(v, list) else []
+    except Exception:
+        return []
+
+
+def row_persisted(row, entries):
+    for e in entries:
+        spec = str(e.get("spec", "")).split(":")[0]
+        if spec == "*" or spec == row["slug"] or spec.startswith(row["slug"] + "-"):
+            return True
+    return False
+
+
 def read_rows():
     rows = []
     if not STATE_FILE or not os.path.isfile(STATE_FILE):
         return rows
+    desired = desired_entries()
     with open(STATE_FILE, encoding="utf-8") as fh:
         for line in fh:
             line = line.rstrip("\n")
@@ -77,6 +97,8 @@ def read_rows():
                 "remote_port": int(c[7] or 0), "pod": c[8], "pid": c[9],
                 "uptime": now - started, "restarts": int(c[11] or 0),
                 "label": c[12], "state": state,
+                "persist": row_persisted(
+                    {"slug": c[1]}, desired) if desired else False,
                 "supervisor_pid": DAEMON_PID, "profile": DAEMON_PROFILE,
             })
     return rows
@@ -175,6 +197,7 @@ class Handler(BaseHTTPRequestHandler):
     def _up(self, body):
         prof = body.get("profile") or DAEMON_PROFILE
         include = body.get("include") or []
+        ephemeral = bool(body.get("ephemeral", False))
         timeout = body.get("timeout", "30s")
         if not isinstance(prof, str) or not PROF_RE.match(prof) or ".." in prof:
             return self._send(400, {"error": "bad profile name"})
@@ -186,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
         args = ["up", "--profile", prof, "--timeout", timeout, "--json"]
         for spec in include:
             args += ["--include", spec]
+        if ephemeral:
+            args.append("--ephemeral")
         rc, out, err = run_cli(args, timeout=3700)
         try:
             tunnels = json.loads(out) if out.strip().startswith("[") else []

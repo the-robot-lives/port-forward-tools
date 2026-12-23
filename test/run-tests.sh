@@ -479,6 +479,7 @@ assert_contains "plist daemon loop argv" "$plist_txt" "__daemon-loop"
 assert_contains "plist binary path" "$plist_txt" "$BIN"
 
 # survivability: daemon + children outlive the subshell that spawned them
+echo '[]' > "$HOME/.config/tunnel-watcher/desired-state.json" 2>/dev/null || true
 (
   export CPF_WEB_PORT=4497 CPF_STATE_DIR="$SB_RUN-surv" FAKE_KUBE_BIND=1
   "$BIN" daemon start >/dev/null 2>&1
@@ -501,6 +502,115 @@ assert_rc "doctor daemon rc" 0 "$rc"
 assert_contains "doctor daemon healthy" "$out" "daemon running"
 assert_contains "doctor web api" "$out" "web API healthy on 127.0.0.1:4499"
 assert_contains "doctor web ui 200" "$out" "web UI serves 200"
+
+# --- 15. desired-state (persistent tunnel sets) ---------------------------------
+DSF="$HOME/.config/tunnel-watcher/desired-state.json"
+ds_dump() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([[e.get("spec"),e.get("profile")] for e in d]))' "$DSF" 2>/dev/null; }
+ds_rows() { python3 -c 'import json,sys
+v=json.loads(sys.argv[1])
+for r in v.get("tunnels",[]):
+    print("%s %s %s" % (r["slug"], r["state"], r.get("persist")))' "$1" 2>/dev/null; }
+
+cpf stop all >/dev/null 2>&1 || true   # clean slate (also clears desired-state)
+assert_eq "stop all clears desired-state" "$(cat "$DSF" 2>/dev/null)" "[]"
+
+# explicit up records; --ephemeral does not; file lives under HOME, not /tmp
+FAKE_KUBE_BIND=1 cpf up --include valkey --timeout 20 >/dev/null 2>&1
+assert_rc "15 up rc" 0 $?
+[[ -f "$DSF" ]] && PASS=$((PASS + 1)) || { FAIL=$((FAIL + 1)); FAILED_NAMES+=("desired file exists"); echo "FAIL: desired file exists"; }
+case "$DSF" in "$SANDBOX/home/"*) PASS=$((PASS + 1)) ;; *) FAIL=$((FAIL + 1)); FAILED_NAMES+=("desired file not under HOME"); echo "FAIL: desired file not under HOME: $DSF" ;; esac
+case "$DSF" in "$SB_RUN"/*) FAIL=$((FAIL + 1)); FAILED_NAMES+=("desired file under runtime tmp"); echo "FAIL: desired file under runtime tmp" ;; *) PASS=$((PASS + 1)) ;; esac
+assert_contains "up records valkey+profile" "$(ds_dump)" '[["valkey", "noizu"]]'
+out=$(api GET /api/tunnels)
+assert_contains "valkey row persist true" "$(ds_rows "$out")" "valkey online True"
+
+before=$(cat "$DSF")
+FAKE_KUBE_BIND=1 cpf up --ephemeral --include platform-valkey --timeout 20 >/dev/null 2>&1
+assert_rc "15 ephemeral up rc" 0 $?
+assert_eq "ephemeral skips recording" "$(cat "$DSF")" "$before"
+out=$(api GET /api/tunnels)
+assert_contains "ephemeral row online" "$(ds_rows "$out")" "platform-valkey online"
+assert_contains "ephemeral row persist false" "$(ds_rows "$out")" "platform-valkey online False"
+cpf stop platform-valkey >/dev/null 2>&1
+assert_eq "ephemeral stop leaves file" "$(cat "$DSF")" "$before"
+
+# down removes; stop all clears
+cpf stop valkey >/dev/null 2>&1
+assert_eq "stop removes entry" "$(cat "$DSF")" "[]"
+FAKE_KUBE_BIND=1 cpf up --include valkey --timeout 20 >/dev/null 2>&1
+assert_contains "re-record valkey" "$(ds_dump)" '[["valkey", "noizu"]]' 
+cpf stop all >/dev/null 2>&1
+assert_eq "stop all clears again" "$(cat "$DSF" 2>/dev/null)" "[]"
+
+# help text
+out=$(cpf up --help 2>&1)
+assert_contains "up --help documents --ephemeral" "$out" "--ephemeral"
+out=$(cpf --help 2>&1)
+assert_contains "help documents desired-state" "$out" "desired-state.json"
+
+# boot respawn: seed desired-state, wipe the RUNTIME state dir, start daemon —
+# rows return online with NO up call; a bad entry must not block the rest
+printf '%s' '[{"spec":"valkey","profile":"noizu"},{"spec":"ghost","profile":"noizu"}]' > "$DSF"
+rm -rf "$SB_RUN-surv"
+(
+  export CPF_WEB_PORT=4497 CPF_STATE_DIR="$SB_RUN-surv" FAKE_KUBE_BIND=1
+  "$BIN" daemon start >/dev/null 2>&1
+  exit 0
+)
+surv_rows=""
+for _ in $(seq 1 40); do   # boot respawn runs async after the web child is up
+  surv_rows=$(CPF_WEB_PORT=4497 api GET /api/tunnels)
+  printf '%s' "$surv_rows" | grep -q '"state": "online"' && break
+  sleep 1
+done
+assert_contains "boot respawn: valkey back online" "$(ds_rows "$surv_rows")" "valkey online"
+assert_contains "boot respawn: valkey persisted flag" "$(ds_rows "$surv_rows")" "valkey online True"
+grep -q "desired-state: FAILED to restore 'ghost'" "$SB_RUN-surv/supervisor.log" \
+  && PASS=$((PASS + 1)) || { FAIL=$((FAIL + 1)); FAILED_NAMES+=("bad entry loud log"); echo "FAIL: bad entry loud log"; }
+grep -q "desired-state restored: valkey" "$SB_RUN-surv/supervisor.log" \
+  && PASS=$((PASS + 1)) || { FAIL=$((FAIL + 1)); FAILED_NAMES+=("good entry restored log"); echo "FAIL: good entry restored log"; }
+CPF_WEB_PORT=4497 CPF_STATE_DIR="$SB_RUN-surv" "$BIN" daemon stop >/dev/null 2>&1 || true
+
+# corrupt desired-state: fail open — daemon boots, treats as empty, logs loudly
+printf 'NOT JSON {{{' > "$DSF"
+rm -rf "$SB_RUN-surv"
+(
+  export CPF_WEB_PORT=4497 CPF_STATE_DIR="$SB_RUN-surv" FAKE_KUBE_BIND=1
+  "$BIN" daemon start >/dev/null 2>&1
+  exit 0
+)
+out=$(CPF_WEB_PORT=4497 api GET /api/health)
+assert_contains "corrupt ds: daemon still healthy" "$out" '"ok": true'
+out=$(CPF_WEB_PORT=4497 api GET /api/tunnels)
+nrows=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1]).get("tunnels",[])))' "$out" 2>/dev/null)
+assert_eq "corrupt ds: treated as empty" "0" "$nrows"
+grep -q "desired-state unreadable" "$SB_RUN-surv/supervisor.log" \
+  && PASS=$((PASS + 1)) || { FAIL=$((FAIL + 1)); FAILED_NAMES+=("corrupt ds loud log"); echo "FAIL: corrupt ds loud log"; }
+CPF_WEB_PORT=4497 CPF_STATE_DIR="$SB_RUN-surv" "$BIN" daemon stop >/dev/null 2>&1 || true
+
+# atomicity: 100 rapid mutations — the file is ALWAYS valid JSON (tmp+rename),
+# including torn reads from a concurrent watcher
+SD="$SANDBOX/ds-hammer"; DH="$SANDBOX/ds-hammer-home"
+rm -rf "$SD" "$DH"; mkdir -p "$SD" "$DH/.config/tunnel-watcher"
+printf '%s' '[]' > "$DH/.config/tunnel-watcher/desired-state.json"
+(
+  for i in $(seq 1 100); do
+    CPF_STATE_DIR="$SD" HOME="$DH" "$BIN" __api-stop-slugs lv >/dev/null 2>&1 || true
+  done
+) &
+HP=$!
+bad=0; reads=0
+while kill -0 "$HP" 2>/dev/null; do
+  [[ -f "$DH/.config/tunnel-watcher/desired-state.json" ]] || { sleep 0.1; continue; }
+  python3 -c 'import json; json.load(open("'"$DH"'/.config/tunnel-watcher/desired-state.json"))' 2>/dev/null || bad=1
+  reads=$((reads + 1))
+done
+wait "$HP"
+assert_eq "atomicity: valid across $reads concurrent reads" 0 "$bad"
+[[ -z "$(ls "$DH/.config/tunnel-watcher" | grep 'tmp.' )" ]] \
+  && PASS=$((PASS + 1)) || { FAIL=$((FAIL + 1)); FAILED_NAMES+=("atomicity: tmp leftovers"); echo "FAIL: tmp leftovers"; }
+out=$(python3 -c 'import json; print(len(json.load(open("'"$DH"'/.config/tunnel-watcher/desired-state.json"))))')
+assert_eq "atomicity: final file valid JSON" "0" "$out"
 
 # --- summary -------------------------------------------------------------------
 echo

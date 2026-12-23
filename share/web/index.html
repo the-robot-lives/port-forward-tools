@@ -37,6 +37,7 @@
 <div class="bar">
   <input id="inc" placeholder="include spec (optional)">
   <input id="to" placeholder="timeout" value="30s" style="width:70px">
+  <label title="up without recording to desired-state.json (one-shot)"><input id="eph" type="checkbox" style="width:auto"> ephemeral</label>
   <button onclick="doUp()">up</button>
   <button onclick="doReload()">reload profile</button>
   <button class="danger" onclick="doDownAll()">down all</button>
@@ -75,7 +76,7 @@ async function refresh() {
   $("meta").textContent = "daemon pid " + (v.daemon_pid||"?") +
     " · profile: " + (v.profile||"—") + " · " + rows.length + " tunnel(s)";
   $("rows").innerHTML = rows.map(r =>
-    "<tr><td>"+r.key+"</td><td>"+r.namespace+"</td><td>"+(r.pod? r.pod : r.target)+"</td>" +
+    "<tr><td>"+r.key+(r.persist ? ' <span title="recorded in desired-state.json — auto-restored at daemon boot">📌</span>' : "")+"</td><td>"+r.namespace+"</td><td>"+(r.pod? r.pod : r.target)+"</td>" +
     "<td>"+r.direction+"</td><td>"+r.local_port+"</td><td>"+r.remote_port+"</td>" +
     '<td class="st-'+r.state+'">'+r.state+"</td><td>"+dur(r.uptime)+"</td><td>"+r.restarts+"</td>" +
     '<td class="acts">' +
@@ -87,7 +88,7 @@ async function refresh() {
     '<tr><td colspan="10" style="color:var(--dim)">no tunnels — press up</td></tr>';
 }
 async function doUp() {
-  const body = {include: $("inc").value ? [$("inc").value] : [], timeout: $("to").value || "30s"};
+  const body = {include: $("inc").value ? [$("inc").value] : [], timeout: $("to").value || "30s", ephemeral: $("eph").checked};
   const v = await api("POST", "/api/up", body);
   v.ok ? toast("up: all online") : toast("up failed/degraded: " + (v.error||""), true);
   refresh();

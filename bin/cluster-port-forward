@@ -8,12 +8,15 @@
 #   cluster-port-forward start [profile|name ...]   # default: data
 #   cluster-port-forward watch [profile|name ...]   # start + supervise (foreground)
 #   cluster-port-forward up [--profile P] [--include spec ...] [--timeout 30s]
-#                           [--json] [--dry-run] [--watch] [--tui]
+#                           [--json] [--dry-run] [--watch] [--tui] [--ephemeral]
 #   cluster-port-forward tui                        # tunnel dashboard (TTY; degrades to status)
 #   cluster-port-forward daemon start|stop|restart|install|uninstall|status|logs
 #   cluster-port-forward daemon install             # always-on via launchd (KeepAlive); web UI on 4321
 #   plain `up`/`stop`/`status` route through the daemon; `--dry-run`, legacy
 #   catalog subcommands, `watch` and `tui` stay purely local.
+#   explicit up (CLI or dashboard) is recorded in
+#   ~/.config/tunnel-watcher/desired-state.json and auto-restored at daemon
+#   boot; --ephemeral skips recording; stop <spec> removes; stop all clears.
 #   cluster-port-forward stop  [name|all]
 #   cluster-port-forward status
 #   cluster-port-forward list
@@ -85,6 +88,9 @@ TW_CONFIG_DIR="${TUNNEL_WATCHER_DIR:-$HOME/.config/tunnel-watcher}"
 TW_DEFAULT_SSH_HOST="noizu.server"
 TW_CONTEXT="${KUBE_CONTEXT:-noizu}"  # --context used by profile/tunnel paths only
 TW_KUBECTL=(kubectl --context "$TW_CONTEXT")
+# desired-state: what SHOULD be running (survives reboots; the runtime state
+# dir does not). Lives next to profiles, NEVER under the /tmp runtime dir.
+TW_DESIRED_FILE="$TW_CONFIG_DIR/desired-state.json"
 
 mkdir -p "$STATE_DIR"
 
@@ -104,8 +110,8 @@ read_lines() {
 }
 
 usage() {
-  # Header comments only (lines 2–38); avoid bleeding into live code
-  sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+  # Header comments only; avoid bleeding into live code
+  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -900,6 +906,88 @@ tw_state_persist() { # [replace] — default merge: T_* rows win, unseen file ke
   mv "$tmp" "$(tw_state_file)"
 }
 
+# --- desired-state (recorded include-specs; boot re-resolves them fresh) -----
+ds_load() { # -> entries JSON array on stdout. Missing/corrupt => [] + loud stderr
+  # (fail open: a bad file must never block boot or wedge the daemon)
+  python3 - "$TW_DESIRED_FILE" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        v = json.load(fh)
+    if not isinstance(v, list):
+        raise ValueError("desired-state file is not a JSON array")
+    out = [{"spec": str(e.get("spec", "")), "profile": str(e.get("profile", ""))}
+           for e in v if isinstance(e, dict) and e.get("spec")]
+    print(json.dumps(out))
+except FileNotFoundError:
+    print("[]")
+except Exception as exc:
+    print("WARNING: desired-state unreadable (%s) - treating as empty" % exc,
+          file=sys.stderr)
+    print("[]")
+PY
+}
+
+ds_save() { # <entries-json> — atomic write (same-dir tmp + rename)
+  mkdir -p "$TW_CONFIG_DIR"
+  local tmp="$TW_DESIRED_FILE.tmp.$$"
+  printf '%s\n' "$1" >"$tmp" && mv -f "$tmp" "$TW_DESIRED_FILE"
+}
+
+ds_record() { # <profile> <spec>... — add/refresh entries (dedup, order kept)
+  [[ $# -ge 2 ]] || return 0
+  local prof="$1"; shift
+  local entries out
+  entries=$(ds_load) || entries="[]"
+  out=$(python3 - "$entries" "$prof" "$@" <<'PY'
+import json, sys
+try:
+    entries = json.loads(sys.argv[1])
+except Exception:
+    entries = []
+prof, specs = sys.argv[2], sys.argv[3:]
+entries = [e for e in entries
+           if e.get("profile") != prof or e.get("spec") not in specs]
+for s in specs:
+    entries.append({"spec": s, "profile": prof})
+print(json.dumps(entries))
+PY
+) || return 0
+  ds_save "$out"
+}
+
+ds_entry_covers_slug() { # <spec> <row-slug> — does a recorded spec cover a row?
+  local espec="${1%%:*}"  # strip :port override
+  [[ "$espec" == "*" ]] && return 0
+  [[ "$espec" == "$2" || "$espec" == "$2"-* ]]
+}
+
+ds_remove_slug() { # <row-slug>... — drop entries covering these slugs
+  [[ $# -ge 1 ]] || return 0
+  local entries out
+  entries=$(ds_load) || entries="[]"
+  out=$(python3 - "$entries" "$@" <<'PY'
+import json, sys
+try:
+    entries = json.loads(sys.argv[1])
+except Exception:
+    entries = []
+slugs = sys.argv[2:]
+
+def covers(spec, slug):
+    s = spec.split(":")[0]
+    return s == slug or s.startswith(slug + "-")
+
+entries = [e for e in entries
+           if not any(covers(str(e.get("spec", "")), s) for s in slugs)]
+print(json.dumps(entries))
+PY
+) || return 0
+  ds_save "$out"
+}
+
+ds_clear() { ds_save "[]" ; }
+
 tw_rows_reset() {
   T_KEY=(); T_SLUG=(); T_KIND=(); T_DIR=(); T_NS=(); T_TARGET=(); T_LOCAL=(); T_REMOTE=()
   T_POD=(); T_LABEL=(); T_EP=(); T_STARTED=(); T_RESTARTS=(); T_PID=()
@@ -1082,6 +1170,7 @@ __daemon_loop() { # the always-on supervisor; owns ALL profile-tunnel children
     CPF_DAEMON_PROFILE="${CPF_DAEMON_PROFILE:-${TUNNEL_WATCHER_PROFILE:-}}" \
     CPF_WEB_PORT="$CPF_WEB_PORT" CPF_WEB_BIN="$SELF_PATH" \
     CPF_WEB_SHARE="$(dirname "$WEB_INDEX")" \
+    CPF_DESIRED_FILE="$TW_DESIRED_FILE" \
       nohup python3 "$WEB_SERVER_PY" >>"$DAEMON_LOG" 2>&1 &
     local webpid=$!
     disown 2>/dev/null || true
@@ -1089,6 +1178,46 @@ __daemon_loop() { # the always-on supervisor; owns ALL profile-tunnel children
     log "web ui serving http://127.0.0.1:$CPF_WEB_PORT"
   else
     warn "web server not found (share/web/server.py) — API disabled, supervision only"
+  fi
+
+  # boot desired-state respawn: recorded include-specs survive reboots (the
+  # runtime state dir does not). Each entry runs the full up pipeline as an
+  # isolated child, so one bad entry can never wedge the daemon or the rest.
+  local ds_json
+  ds_json=$(ds_load 2>>"$LOG_FILE") || ds_json="[]"
+  if [[ "$ds_json" != "[]" ]]; then
+    local -a DS_SPEC=() DS_PROF=()
+    local dspec dprof
+    while IFS=$'\t' read -r dspec dprof; do
+      [[ -n "$dspec" ]] && { DS_SPEC+=("$dspec"); DS_PROF+=("$dprof"); }
+    done < <(printf '%s' "$ds_json" | python3 -c 'import json,sys
+for e in json.load(sys.stdin):
+    print("%s\t%s" % (e.get("spec",""), e.get("profile","")))' 2>/dev/null || true)
+    local di already ri upout uprc
+    for di in "${!DS_SPEC[@]}"; do
+      dspec="${DS_SPEC[$di]}"; dprof="${DS_PROF[$di]}"
+      already=0
+      tw_state_load
+      for ri in "${!T_SLUG[@]}"; do
+        if ds_entry_covers_slug "$dspec" "${T_SLUG[$ri]}" && is_alive "${T_PID[$ri]:-}"; then
+          already=1; break
+        fi
+      done
+      if [[ "$already" == "1" ]]; then
+        log "desired-state: '$dspec' (profile $dprof) already running — no respawn"
+        continue
+      fi
+      local -a upargs=(up --profile "$dprof" --timeout 30s)
+      [[ "$dspec" != "*" ]] && upargs+=(--include "$dspec")
+      upout=$(CPF_API_INTERNAL=1 "$SELF_PATH" ${upargs[@]+"${upargs[@]}"} 2>&1) && uprc=0 || uprc=$?
+      if [[ "$uprc" != "0" ]]; then
+        log "desired-state: FAILED to restore '$dspec' (profile $dprof, rc $uprc) — keeping the rest"
+        log "desired-state failure detail: $(printf '%s\n' "$upout" | tail -2 | tr '\n' ' ' | cut -c1-200)"
+      else
+        log "desired-state restored: $dspec (profile $dprof)"
+      fi
+    done
+    tw_state_persist   # fold child-written rows into canonical state
   fi
 
   # supervision loop with per-key backoff (state reloaded each tick to pick up
@@ -1320,6 +1449,7 @@ __api_stop_slugs() { # slug... — stop + remove every row of these slugs
   T_POD=("${PO[@]+${PO[@]}}"); T_PID=("${PI[@]+${PI[@]}}"); T_STARTED=("${ST[@]+${ST[@]}}"); T_RESTARTS=("${RS[@]+${RS[@]}}")
   T_LABEL=("${LB[@]+${LB[@]}}"); T_EP=("-1")
   tw_state_persist replace   # removal — merge would resurrect the stopped rows
+  ds_remove_slug "$@" || true   # desired-state in sync (server-only path)
   ok "stopped: $*"
 }
 
@@ -1568,10 +1698,11 @@ tw_plan_report() { # warnings/errors to stderr
 
 # --- Tunnel profiles: headless up ---------------------------------------------
 cmd_up() {
-  local prof="" spec_args=() tw_timeout="30s" json=0 dry=0 watch=0 tui=0 a
+  local prof="" spec_args=() tw_timeout="30s" json=0 dry=0 watch=0 tui=0 ephemeral=0 a
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --profile) prof="$2"; shift 2 ;;
+      --ephemeral) ephemeral=1; shift ;;
       --include|-i) local -a parts; IFS=',' read -ra parts <<<"$2"; spec_args+=("${parts[@]}"); shift 2 ;;
       --timeout) tw_timeout="$2"; shift 2 ;;
       --json) json=1; shift ;;
@@ -1622,7 +1753,8 @@ cmd_up() {
     for s in ${spec_args[@]+"${spec_args[@]}"}; do
       inc_json+="${inc_json:+,}$(api_json_escape "$s")"
     done
-    body="{\"profile\":$(api_json_escape "${prof:-}"),\"include\":[${inc_json}],\"timeout\":$(api_json_escape "$tw_timeout")}"
+    body="{\"profile\":$(api_json_escape "${prof:-}"),\"include\":[${inc_json}],\"timeout\":$(api_json_escape "$tw_timeout"),\"ephemeral\":$([[ "$ephemeral" == "1" ]] && echo true || echo false)}"
+
     api_out=$(tw_api POST /api/up "$body")
     if [[ "$TW_API_RC" -eq 2 ]]; then
       fail "daemon went away mid-up — cluster-port-forward daemon start"
@@ -1651,6 +1783,17 @@ except Exception: print("up failed")' 2>/dev/null)
     T_RESTARTS[$i]=$(tw_state_restarts_for "${T_KEY[$i]}")
   done
   tw_state_persist
+
+  # desired-state record: ONLY explicit up routed through the daemon
+  # (CPF_API_INTERNAL=1 — covers CLI-with-daemon and dashboard); --ephemeral
+  # and foreground/legacy sessions never touch the file
+  if [[ "${CPF_API_INTERNAL:-}" == "1" && "$ephemeral" != "1" ]]; then
+    if [[ ${#spec_args[@]} -gt 0 ]]; then
+      ds_record "${prof:-}" ${spec_args[@]+"${spec_args[@]}"} || true
+    else
+      ds_record "${prof:-}" "*" || true   # whole-profile up
+    fi
+  fi
 
   local deadline=$(( $(date +%s) + tsec )) alldone
   while :; do
@@ -2108,6 +2251,9 @@ cmd_stop() {
   for n in "${sel[@]}"; do stop_one "$n" || true; done
   if [[ $# -eq 0 || "${1:-}" == all ]]; then
     tw_stop_all  # profile tunnels too
+    # server-exec'd stop-all = explicit user intent (dashboard or CLI);
+    # daemon shutdown must NOT clear desired-state (it only gate keeps here)
+    [[ "${CPF_API_INTERNAL:-}" == "1" ]] && ds_clear
   fi
 }
 
